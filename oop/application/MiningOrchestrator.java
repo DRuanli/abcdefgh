@@ -18,21 +18,18 @@ import java.util.concurrent.*;
 import static oop.infrastructure.util.NumericalConstants.EPSILON;
 
 /**
- * Orchestrates the five-phase PTK-HUIM mining workflow.
+ * Orchestrates the three-phase PTK-HUIM mining workflow.
  *
  * <h3>Phase sequence</h3>
  * <ol>
- *   <li><b>PREPROCESSING</b> — compute PTWU and EP for all items via {@link PTWUCalculator}.</li>
- *   <li><b>RANKING AND UPU-LIST CONSTRUCTION</b> — rank items by PTWU ascending,
- *       build per-item {@link oop.domain.model.UtilityProbabilityList} entries.</li>
- *   <li><b>SINGLE-ITEM EVALUATION</b> — admit qualifying 1-itemsets into the collector.</li>
- *   <li><b>THRESHOLD CAPTURE</b> — snapshot the current Top-K minimum EU as
- *       {@code initialMiningThreshold} to prevent TOCTOU races in Phase 5.</li>
- *   <li><b>PARALLEL PREFIX-GROWTH MINING</b> — ForkJoin work-stealing across
- *       all prefix subtrees using the selected {@link oop.domain.engine.SearchEngine}.</li>
+ *   <li><b>PREPROCESSING</b> — compute PTWU and EP for all items via {@link PTWUCalculator},
+ *       rank items by PTWU ascending, and build per-item {@link oop.domain.model.UtilityProbabilityList} entries.</li>
+ *   <li><b>INITIALIZATION</b> — evaluate and admit qualifying 1-itemsets into the collector,
+ *       then snapshot the current Top-K minimum EU as {@code initialMiningThreshold} to prevent TOCTOU races in Phase 3.</li>
+ *   <li><b>MINING</b> — ForkJoin work-stealing across all prefix subtrees using the selected {@link oop.domain.engine.SearchEngine}.</li>
  * </ol>
  *
- * <p>Parallelization scope (Phases 1–2 and/or Phase 5) is controlled by
+ * <p>Parallelization scope (Phase 1 preprocessing and/or Phase 3 mining) is controlled by
  * {@link MiningConfiguration.ParallelizationScope}.
  *
  * <p>All phases share state through a {@link MiningContext} instance that
@@ -60,7 +57,7 @@ public final class MiningOrchestrator {
     }
 
     /**
-     * Executes the five-phase PTK-HUIM algorithm on the given database.
+     * Executes the three-phase PTK-HUIM algorithm on the given database.
      *
      * @param profitTable profit table (same instance as passed to the constructor)
      * @param database    list of uncertain transactions to mine
@@ -71,137 +68,145 @@ public final class MiningOrchestrator {
 
         ParallelizationScope scope = config.getParallelizationScope();
 
-        // PHASE 1: Preprocessing
+        // PHASE 1: Preprocessing (PTWU/EP computation + Ranking + UPU-List construction)
         long t1 = System.currentTimeMillis();
         boolean prepParallel = (scope == ParallelizationScope.FULL_PARALLEL ||
                                 scope == ParallelizationScope.PARALLEL_PREP);
         if (config.isDebugMode()) {
-            System.err.printf("[Phase 1] Computing PTWU and item probabilities (%s)...%n",
+            System.err.printf("[Phase 1: PREPROCESSING] Computing PTWU, EP, ranking items, and building UPU-Lists (%s)...%n",
                 prepParallel ? "parallel" : "sequential");
         }
-        if (prepParallel) {
-            phase1_Preprocessing(context);
-        } else {
-            phase1_Preprocessing_Sequential(context);
-        }
+        phase1_Preprocessing(context, prepParallel);
         long t2 = System.currentTimeMillis();
         if (config.isDebugMode()) {
             System.err.printf("[Phase 1] Time: %d ms%n", t2 - t1);
         }
 
-        // PHASE 2: Ranking and UPU-List Construction
+        // PHASE 2: Initialization (Single-item evaluation + Threshold capture)
         if (config.isDebugMode()) {
-            System.err.printf("[Phase 2] Ranking items and building UPU-Lists (%s)...%n",
-                prepParallel ? "parallel" : "sequential");
+            System.err.println("[Phase 2: INITIALIZATION] Evaluating 1-itemsets and capturing initial threshold...");
         }
-        if (prepParallel) {
-            phase2_RankingAndConstruction(context);
-        } else {
-            phase2_RankingAndConstruction_Sequential(context);
-        }
+        phase2_Initialization(context);
         long t3 = System.currentTimeMillis();
         if (config.isDebugMode()) {
             System.err.printf("[Phase 2] Time: %d ms%n", t3 - t2);
         }
 
-        // PHASE 3: Single-Item Evaluation
-        if (config.isDebugMode()) {
-            System.err.println("[Phase 3] Evaluating single-item patterns...");
-        }
-        phase3_SingleItemEvaluation(context);
-        long t4 = System.currentTimeMillis();
-        if (config.isDebugMode()) {
-            System.err.printf("[Phase 3] Time: %d ms%n", t4 - t3);
-        }
-
-        // PHASE 4: Threshold Capture
-        if (config.isDebugMode()) {
-            System.err.println("[Phase 4] Capturing initial threshold...");
-        }
-        context.getThresholdCoordinator().captureInitialThreshold();
-        if (config.isDebugMode()) {
-            System.err.printf("[Phase 4] Initial threshold: %.4f%n",
-                context.getThresholdCoordinator().getInitialThreshold());
-        }
-        long t5 = System.currentTimeMillis();
-        if (config.isDebugMode()) {
-            System.err.printf("[Phase 4] Time: %d ms%n", t5 - t4);
-        }
-
-        // PHASE 5: Mining
+        // PHASE 3: Mining (Parallel prefix-growth)
         boolean miningParallel = (scope == ParallelizationScope.FULL_PARALLEL ||
                                   scope == ParallelizationScope.PARALLEL_MINING);
         if (config.isDebugMode()) {
-            System.err.printf("[Phase 5] Starting %s mining...%n",
+            System.err.printf("[Phase 3: MINING] Starting %s prefix-growth mining...%n",
                 miningParallel ? "parallel" : "sequential");
         }
-        if (miningParallel) {
-            phase5_ParallelMining(context);
-        } else {
-            phase5_SequentialMining(context);
-        }
-        long t6 = System.currentTimeMillis();
+        phase3_Mining(context, miningParallel);
+        long t4 = System.currentTimeMillis();
         if (config.isDebugMode()) {
-            System.err.printf("[Phase 5] Time: %d ms%n", t6 - t5);
-            System.err.printf("[TOTAL] Time: %d ms%n", t6 - t1);
+            System.err.printf("[Phase 3] Time: %d ms%n", t4 - t3);
+            System.err.printf("[TOTAL] Time: %d ms%n", t4 - t1);
         }
 
         return context.getCollector().getCollectedPatterns();
     }
 
-    private void phase1_Preprocessing(MiningContext context) {
-        PTWUCalculator.Phase1Result phase1 = ptwuCalculator.computePhase1_Parallel(
-            context.getDatabase(), executorPool);
-        applyPhase1Result(context, phase1);
-    }
+    // =========================================================================
+    // Phase 1: Preprocessing
+    // =========================================================================
 
-    private void phase1_Preprocessing_Sequential(MiningContext context) {
-        PTWUCalculator.Phase1Result phase1 = ptwuCalculator.computePhase1_Sequential(
-            context.getDatabase());
-        applyPhase1Result(context, phase1);
-    }
+    /**
+     * Phase 1: PREPROCESSING - Computes PTWU and EP for all items, ranks items by PTWU,
+     * and builds UPU-Lists for all valid single items.
+     *
+     * @param context the mining context
+     * @param parallel if true, uses parallel execution; otherwise sequential
+     */
+    private void phase1_Preprocessing(MiningContext context, boolean parallel) {
+        // Step 1a: Compute PTWU and EP
+        PTWUCalculator.Phase1Result phase1Result = parallel
+            ? ptwuCalculator.computePhase1_Parallel(context.getDatabase(), executorPool)
+            : ptwuCalculator.computePhase1_Sequential(context.getDatabase());
 
-    private void applyPhase1Result(MiningContext context, PTWUCalculator.Phase1Result phase1) {
-        context.setItemPTWU(phase1.ptwu);
-        context.setItemExistentialProbabilities(phase1.ep);
+        // Step 1b: Filter valid items by EP threshold
+        context.setItemPTWU(phase1Result.ptwu);
+        context.setItemExistentialProbabilities(phase1Result.ep);
 
-        Set<Integer> validItems = phase1.ep.entrySet().stream()
+        Set<Integer> validItems = phase1Result.ep.entrySet().stream()
             .filter(e -> e.getValue() >= config.getMinProbability() - EPSILON)
             .map(Map.Entry::getKey)
             .collect(Collectors.toSet());
         context.setValidItems(validItems);
 
         if (config.isDebugMode()) {
-            System.err.printf("[Phase 1] Valid items: %d / %d%n",
-                validItems.size(), phase1.ep.size());
+            System.err.printf("  Valid items after EP filter: %d / %d%n",
+                validItems.size(), phase1Result.ep.size());
         }
-    }
 
-    private void phase2_RankingAndConstruction(MiningContext context) {
+        // Step 1c: Rank items by PTWU ascending
         ItemRanking ranking = ItemRanking.fromPTWUMap(
             context.getItemPTWU(), context.getValidItems());
         context.setItemRanking(ranking);
 
-        Map<Integer, UtilityProbabilityList> singleItemLists =
-            buildSingleItemLists_Parallel(context);
+        // Step 1d: Build UPU-Lists for all valid single items
+        Map<Integer, UtilityProbabilityList> singleItemLists = parallel
+            ? buildSingleItemLists_Parallel(context)
+            : buildSingleItemLists_Sequential(context);
         context.setSingleItemLists(singleItemLists);
 
         if (config.isDebugMode()) {
-            System.err.printf("[Phase 2] Created %d UPU-Lists%n", singleItemLists.size());
+            System.err.printf("  UPU-Lists created: %d%n", singleItemLists.size());
         }
     }
 
-    private void phase2_RankingAndConstruction_Sequential(MiningContext context) {
-        ItemRanking ranking = ItemRanking.fromPTWUMap(
-            context.getItemPTWU(), context.getValidItems());
-        context.setItemRanking(ranking);
+    // =========================================================================
+    // Phase 2: Initialization
+    // =========================================================================
 
-        Map<Integer, UtilityProbabilityList> singleItemLists =
-            buildSingleItemLists_Sequential(context);
-        context.setSingleItemLists(singleItemLists);
+    /**
+     * Phase 2: INITIALIZATION - Evaluates all 1-itemsets and captures the initial
+     * Top-K threshold before parallel mining begins.
+     *
+     * @param context the mining context
+     */
+    private void phase2_Initialization(MiningContext context) {
+        // Step 2a: Evaluate and collect 1-itemsets
+        TopKPatternCollector collector = context.getCollector();
+        for (int item : context.getItemRanking().getSortedItems()) {
+            UtilityProbabilityList itemList = context.getSingleItemLists().get(item);
+            if (itemList == null) continue;
+
+            double eu = itemList.expectedUtility;
+            double ep = itemList.existentialProbability;
+
+            boolean epOk = !config.isEpPruningEnabled() || ep >= config.getMinProbability() - EPSILON;
+            if (epOk && eu >= collector.admissionThreshold - EPSILON) {
+                collector.tryCollect(itemList);
+            }
+        }
+
+        // Step 2b: Capture initial threshold for mining phase
+        context.getThresholdCoordinator().captureInitialThreshold();
 
         if (config.isDebugMode()) {
-            System.err.printf("[Phase 2] Created %d UPU-Lists%n", singleItemLists.size());
+            System.err.printf("  Initial threshold captured: %.4f%n",
+                context.getThresholdCoordinator().getInitialThreshold());
+        }
+    }
+
+    // =========================================================================
+    // Phase 3: Mining
+    // =========================================================================
+
+    /**
+     * Phase 3: MINING - Explores all multi-item patterns via prefix-growth with pruning.
+     *
+     * @param context the mining context
+     * @param parallel if true, uses parallel ForkJoin mining; otherwise sequential
+     */
+    private void phase3_Mining(MiningContext context, boolean parallel) {
+        if (parallel) {
+            phase3_Mining_Parallel(context);
+        } else {
+            phase3_Mining_Sequential(context);
         }
     }
 
@@ -387,21 +392,6 @@ public final class MiningOrchestrator {
         return items;
     }
 
-    private void phase3_SingleItemEvaluation(MiningContext context) {
-        TopKPatternCollector collector = context.getCollector();
-        for (int item : context.getItemRanking().getSortedItems()) {
-            UtilityProbabilityList itemList = context.getSingleItemLists().get(item);
-            if (itemList == null) continue;
-
-            double eu = itemList.expectedUtility;
-            double ep = itemList.existentialProbability;
-
-            boolean epOk = !config.isEpPruningEnabled() || ep >= config.getMinProbability() - EPSILON;
-            if (epOk && eu >= collector.admissionThreshold - EPSILON) {
-                collector.tryCollect(itemList);
-            }
-        }
-    }
 
     private SearchEngine createSearchEngine(UPUListJoiner joiner, MiningContext context) {
         double initialThreshold = context.getThresholdCoordinator().getInitialThreshold();
@@ -436,19 +426,23 @@ public final class MiningOrchestrator {
         }
     }
 
-    private void logPhase5Strategy(MiningContext context) {
+    private void logMiningStrategy(MiningContext context) {
         if (config.isDebugMode()) {
-            System.err.printf("[Phase 5] Using search strategy: %s%n", config.getSearchStrategy());
+            System.err.printf("  Using search strategy: %s%n", config.getSearchStrategy());
             if (config.isApproximateStrategy()) {
-                System.err.println("[Phase 5] WARNING: BEAM is approximate — results may differ from true top-k");
+                System.err.println("  WARNING: BEAM is approximate — results may differ from true top-k");
             }
         }
     }
 
-    private void phase5_ParallelMining(MiningContext context) {
+    // =========================================================================
+    // Helper Methods
+    // =========================================================================
+
+    private void phase3_Mining_Parallel(MiningContext context) {
         UPUListJoiner joiner = new UPUListJoiner();
         SearchEngine engine = createSearchEngine(joiner, context);
-        logPhase5Strategy(context);
+        logMiningStrategy(context);
 
         int globalCutoff = context.getItemRanking().findFirstIndexAboveThreshold(
             context.getThresholdCoordinator().getInitialThreshold());
@@ -468,10 +462,10 @@ public final class MiningOrchestrator {
         executorPool.invoke(rootTask);
     }
 
-    private void phase5_SequentialMining(MiningContext context) {
+    private void phase3_Mining_Sequential(MiningContext context) {
         UPUListJoiner joiner = new UPUListJoiner();
         SearchEngine engine = createSearchEngine(joiner, context);
-        logPhase5Strategy(context);
+        logMiningStrategy(context);
 
         int globalCutoff = context.getItemRanking().findFirstIndexAboveThreshold(
             context.getThresholdCoordinator().getInitialThreshold());

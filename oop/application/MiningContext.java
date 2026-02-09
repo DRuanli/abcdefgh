@@ -8,21 +8,21 @@ import oop.infrastructure.parallel.TwoThresholdCoordinator;
 import java.util.*;
 
 /**
- * Mutable state container that threads data through the five mining phases.
+ * Mutable state container that threads data through the three mining phases.
  *
  * <p>Each phase reads from earlier fields and writes to its own output fields.
- * The access pattern is strictly sequential per phase (phases 1–4 are single-threaded
+ * The access pattern is strictly sequential per phase (phases 1–2 are single-threaded
  * or barrier-synchronized before the next phase starts), so no locking is needed on
- * the context fields themselves.  Phase-5 access to the {@link TopKPatternCollector}
+ * the context fields themselves.  Phase 3 access to the {@link TopKPatternCollector}
  * is thread-safe through the collector's own lock.
  *
  * <h3>Data flow</h3>
  * <pre>
- *   Phase 1 → itemPTWU, itemExistentialProbabilities, validItems
- *   Phase 2 → itemRanking, singleItemLists
- *   Phase 3 → collector (via tryCollect)
- *   Phase 4 → thresholdCoordinator.captureInitialThreshold()
- *   Phase 5 → collector (via tryCollect, parallel)
+ *   Phase 1 (PREPROCESSING) → itemPTWU, itemExistentialProbabilities, validItems,
+ *                             itemRanking, singleItemLists
+ *   Phase 2 (INITIALIZATION) → collector (via tryCollect for 1-itemsets),
+ *                              thresholdCoordinator.captureInitialThreshold()
+ *   Phase 3 (MINING) → collector (via tryCollect for multi-itemsets, parallel)
  * </pre>
  */
 public final class MiningContext {
